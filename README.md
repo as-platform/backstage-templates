@@ -1,10 +1,29 @@
 # backstage-templates
 
-🇷🇺 [Русская версия](README_RUS.md)
+[Русская версия](README_RUS.md)
 
-Backstage scaffolder templates and repository skeletons for the [as-platform](https://github.com/as-platform) homelab platform, with CI/CD and security wired in.
+Backstage templates for new as-platform services. A new service gets CI/CD and security checks from the start.
 
-## Layout
+## Quickstart
+
+Pick a template in the portal. To test the templates locally:
+
+```bash
+npm ci
+npm test
+```
+
+## Features
+
+- **Stacks:** Go, FastAPI, React and a monorepo.
+- **Registration:** creates the repository and adds it to the catalog.
+- **Deploy:** opens a pull request to the GitOps repository.
+
+## Usage
+
+Set these secrets in every new repository by hand: `ZOT_USER`, `ZOT_PASSWORD`, `COSIGN_PRIVATE_KEY`, `COSIGN_PASSWORD`, `PLATFORM_TOKEN`.
+
+## Structure
 
 ```text
 .
@@ -24,79 +43,6 @@ Backstage scaffolder templates and repository skeletons for the [as-platform](ht
 └── tests                            # fixtures and npm test
 ```
 
-## What every template does
-
-**Steps:** render the skeleton → create the repository → give the repository access to the runner group → render `apps/<name>/values.yaml` → open a pull request in [`k3s`](https://github.com/as-platform/k3s) → register the component in the catalog. Rendering the values and opening the pull request run only when deploy to dev is on; the runner access and the registration always run. The runner access step calls the custom action `github:runner-group:add-repo` of the portal: without it the CI of a new private repository waits in the queue, because the runner group `Default` is limited to selected repositories.
-
-**The form** asks for a name, an owner (a catalog group), an optional description and deploy to dev (default on). The name becomes the repository, namespace, Argo CD Application and Helm release name: 3 to 32 characters (28 for `monorepo`), lowercase letters, digits and dashes. Names of platform components and their namespaces are rejected; `monorepo` also rejects `kube` and the catalog system `as-platform`. Repositories are always created private, because their CI runs on self-hosted runners.
-
-**The generated service** listens on `:8080` with `/healthz` and `/readyz`, shuts down gracefully, and ships a Dockerfile on the golden images, `catalog-info.yaml`, a Renovate config and a CI workflow. The workflow calls the reusable workflows of [`ci-templates`](https://github.com/as-platform/ci-templates) (`@main`): language CI, a security scan (gitleaks, trivy, hadolint, semgrep), then image build, scan, push and cosign signature, then a bump of the image tag in `k3s`. Containers run as user `65532` on a read-only root filesystem, so the service must not write to disk.
-
-## The templates
-
-- **`back-go`**: Go standard library, `golangci-lint`, `go test -race`.
-- **`back-python`**: FastAPI and uvicorn, `uv` with a committed `uv.lock`, `ruff`, `pytest`. The image installs the locked dependencies with `uv pip install --target` (no virtual environment: the interpreter paths differ between the build image and the distroless runtime) and has no compiler, so only packages with wheels work. The Application gets a memory limit of `256Mi`.
-- **`front-react`**: Vite, React and TypeScript with `vitest`, `eslint` and `tsc`. There is no web server image, so the repository ships a small Node static server (`server/server.mjs`, standard library only, SPA fallback, `/healthz`, `/readyz`, no writes to disk) that runs on `golden/runtime:node`. `.npmrc` pins exact versions and waits seven days for new releases.
-- **`monorepo`**: `services/api` (Go or Python, chosen in the form) and `services/web` (the React skeleton). Each service is its own image and its own Application (`<name>-api`, `<name>-web`) with its own namespace and host; one pull request in `k3s` adds both. The CI builds and deploys only the services whose files changed: a change outside `services/*` selects both, a change to Markdown files only selects none. The services do not talk to each other out of the box. The catalog gets one System and two Components.
-
-Postponed: the `as-skill` harness option in the form.
-
-## Checks
-
-```bash
-npm ci
-npm test                  # schema, form rules, rendered output of eight fixtures
-npm run render -- back-go-full
-npm run check:rendered    # lint, tests, build, actionlint, hadolint on every rendered project
-RUN_SCANS=true npm run check:rendered   # adds trivy and semgrep
-```
-
-`check:rendered` renders every fixture and runs the checks of its language (Go, Python, Node), `hadolint` on every Dockerfile and `actionlint` on every workflow. It needs `go`, `golangci-lint`, `uv`, `node`, `actionlint` and `hadolint` on `PATH`, plus `trivy` and `uvx` for the scans. The CI of this repository runs it on a GitHub-hosted runner; the scans run every Monday and on manual dispatch.
-
-The versions of `golangci-lint`, `actionlint`, `hadolint`, `trivy` (with sha256), `uv` and `semgrep` are pinned in `.github/workflows/ci.yml` and `scripts/check-rendered.sh` and bumped by hand. Renovate ignores `skeletons/**`, so the lock files of the skeletons (`uv.lock`, `package-lock.json`) are refreshed by hand too. The image tag bump test keeps a copy of the `awk` script from `ci-templates/actions/bump-image-tag`; change both together.
-
-The tests also reject comments and lint suppressions in the rendered files, scanner ignore files in the skeletons and any file skipped because an earlier step already wrote it. `scripts/render.mjs` mirrors `fetch:template` of the portal (skipping existing files, `copyWithoutTemplating`, binary files, file modes).
-
-## After the template creates a service
-
-The new repository needs its own variable and secrets: organization-level ones are not available to private repositories on the Free plan. The variable `ZOT_REGISTRY` is set by the template.
-
-```bash
-gh variable set ZOT_REGISTRY --body zot.homelab -R as-platform/<name>
-gh secret set ZOT_USER -R as-platform/<name>
-gh secret set ZOT_PASSWORD -R as-platform/<name>
-gh secret set COSIGN_PRIVATE_KEY -R as-platform/<name> < cosign.key
-gh secret set COSIGN_PASSWORD -R as-platform/<name>
-gh secret set PLATFORM_TOKEN -R as-platform/<name>
-```
-
-`PLATFORM_TOKEN` is a fine-grained personal access token limited to the `k3s` repository with `Contents: Read and write`. It lets the CI of the service commit the new image tag. If the token is rejected (`Invalid username or token` in the `deploy` job), it has expired or was not approved by the organization.
-
-GitHub fixes the values of the secrets when a run is created. The first push to the new repository starts a run before the secrets exist, so set the secrets, wait until that run has finished (or cancel it), and only then re-run it with `gh run rerun <id> --failed`. Re-running while the run is still going is refused, and a job that starts after you set the secrets still sees them empty.
-
-First deploy:
-
-1. Do not merge the pull request in `k3s` yet.
-2. After the re-run `go`, `python` or `node`, `security` and `image` go green. `deploy` fails with `values.yaml not found`, as the file is not in `k3s` yet.
-3. Merge the pull request. The Application is `Degraded` (`ImagePullBackOff` on the placeholder tag `bootstrap`) until the next step.
-4. Re-run the `deploy` job: it commits the real tag, Argo CD syncs (it polls Git every few minutes), and the service answers on `https://<name>.homelab`. Add `<name>.homelab` to `/etc/hosts` next to the other `*.homelab` entries. For `monorepo` there are two jobs (`deploy-api`, `deploy-web`) and two names, `<name>-api.homelab` and `<name>-web.homelab`.
-
-After deleting a service repository, remove `apps/<name>` from `k3s` too: a stale directory is silently overwritten by the pull request of a new service with the same name. The derived names of a monorepo (`<name>-api`, `<name>-web`) are not protected by the uniqueness of repository names either.
-
-## Not done yet
-
-- The dry run of the templates. The templates take their skeletons from outside their own folder, which the Template Editor does not see.
-- The repository secrets are still a manual step: the portal does not hold the registry password or the signing key. The plan is to stop using repository secrets and let the CI read them from OpenBao with a GitHub OIDC token (not started).
-- The `as-skill` harness option in the form (postponed).
-- A structural protection against name collisions between services (a prefix in the Application name of the `apps` ApplicationSet): only the list of reserved names works today.
-- The form rejects a reserved name with the generic message `'Name' must NOT be valid`; the field description explains that platform names are reserved.
-
-## Related repositories
-
-- [`backstage`](https://github.com/as-platform/backstage) — the portal that reads these templates
-- [`ci-templates`](https://github.com/as-platform/ci-templates) — the reusable workflows that generated repositories call
-- [`k3s`](https://github.com/as-platform/k3s) — the GitOps repository that receives the deployment PR
-
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+[MIT](LICENSE)
